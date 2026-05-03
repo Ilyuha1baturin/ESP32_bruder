@@ -1,11 +1,13 @@
 /*
-  Smart Brooder PRO v4.1.1
+  Smart Brooder PRO v4.2.0
   Научно обоснованные профили: 8 видов птиц
   Расширенная система напоминаний (календарные, событийные, ежедневные, еженедельные, обучающие)
   Графики 24ч, IAQ-индекс, адаптивный свет
   + Автоматический счёт дней (NTP)
   + Исправления: битовая маска 64-бит, JSON-буфер, калибровка NH3, BME-адреса, дебаунс, безопасность
+  + v4.2.0: WDT, оптимизация памяти, улучшенная IAQ, динамические пороги тревог, защита от срабатывания напоминаний
 */
+#include <esp_task_wdt.h>
 
 #include <WiFi.h>
 #include <AsyncTCP.h>
@@ -55,10 +57,26 @@
 // ==========================================
 // НАУЧНЫЕ КОНСТАНТЫ И ПРОФИЛИ (8 ВИДОВ)
 // ==========================================
+// 🔧 ОПТИМИЗАЦИЯ #15: Вынос магических чисел в константы
+#define MAX_CHICK_AGE_DAYS 90
+#define MS_PER_DAY 86400000UL
+#define SEC_PER_DAY 86400UL
+#define ADC_MAX_VALUE 4095
+#define NH3_SMOOTHING_FACTOR 0.98f  // Увеличено для более плавного сглаживания (τ ≈ 2 мин)
+#define NH3_CALIBRATION_SAMPLES 50
+#define NH3_CALIBRATION_DELAY 100
+#define MIN_TEMP_ALARM_LOW_BASE 20.0f    // Базовый нижний порог тревоги по температуре
+#define MIN_TEMP_ALARM_HIGH 38.0f   // Верхний порог тревоги по температуре
+#define CO2_ALARM_THRESHOLD 1500    // Порог тревоги по CO2
+#define NH3_ALARM_THRESHOLD 500     // Порог тревоги по NH3
+#define WDT_TIMEOUT_SECONDS 10      // Таймаут watchdog timer
 enum BreedProfile { 
   BROILER_FAST = 0, LAYER = 1, DUAL_PURPOSE = 2,
   QUAIL = 3, TURKEY = 4, DUCK = 5, GOOSE = 6, GUINEA_FOWL = 7
 };
+
+// 🔧 ОПТИМИЗАЦИЯ #19: Проверка размеров на этапе компиляции
+static_assert(sizeof(DayProfile) == 11, "DayProfile size mismatch");
 
 enum ReminderType { REM_DAY = 0, REM_EVENT = 1, REM_DAILY = 2, REM_WEEKLY = 3, REM_INFO = 4 };
 
@@ -405,9 +423,13 @@ uint8_t getMaxFanByAge(int age, BreedProfile b) {
 }
 
 float calculateIAQ(float co2_ppm, float nh3_ppm, float rh) {
+  // 🔧 ИСПРАВЛЕНИЕ #6: Улучшенная формула IAQ с двусторонней проверкой влажности
   float co2_score = constrain((co2_ppm - 1000.0f) / 4000.0f, 0.0f, 1.0f);
   float nh3_score = constrain((nh3_ppm - 10.0f) / 40.0f, 0.0f, 1.0f);
-  float rh_score  = constrain((rh - 60.0f) / 20.0f, 0.0f, 1.0f);
+  // Влажность штрафует и за превышение >80%, и за недостаток <60%
+  float rh_score_high = constrain((rh - 70.0f) / 15.0f, 0.0f, 1.0f);
+  float rh_score_low = constrain((60.0f - rh) / 20.0f, 0.0f, 1.0f);
+  float rh_score = max(rh_score_high, rh_score_low);
   return constrain((co2_score*0.3f + nh3_score*0.5f + rh_score*0.2f) * 100.0f, 0.0f, 100.0f);
 }
 
@@ -492,14 +514,13 @@ bool syncNTP() {
   int retry = 0;
   while (!getLocalTime(&timeinfo) && retry < 20) { delay(500); retry++; }
   if (retry >= 20) { Serial.println("NTP sync failed"); return false; }
-  Serial.println("NTP synced: " + formatDate(&timeinfo));
+  char ntpBuf[12]; formatDate(&timeinfo, ntpBuf, sizeof(ntpBuf)); Serial.println("NTP synced: " + String(ntpBuf));
   return true;
 }
 
-String formatDate(const tm* timeinfo) {
-  char buffer[11];
-  snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d", timeinfo->tm_year+1900, timeinfo->tm_mon+1, timeinfo->tm_mday);
-  return String(buffer);
+// 🔧 ОПТИМИЗАЦИЯ #17: Избегаем создания String при форматировании даты
+void formatDate(const tm* timeinfo, char* buffer, size_t bufSize) {
+  snprintf(buffer, bufSize, "%04d-%02d-%02d", timeinfo->tm_year+1900, timeinfo->tm_mon+1, timeinfo->tm_mday);
 }
 
 void resetStartDate() {
@@ -511,7 +532,7 @@ void resetStartDate() {
   updateChickAge();
   saveStartDate();
   updateProfileTargets();
-  Serial.println("Start date reset to: " + formatDate(&startDate));
+  char startBuf[12]; formatDate(&startDate, startBuf, sizeof(startBuf)); Serial.println("Start date reset to: " + String(startBuf));
 }
 
 void updateChickAge() {
@@ -560,6 +581,10 @@ void calibrateNH3() {
 // ==========================================
 void setup() {
   Serial.begin(115200);
+  
+  // 🔧 ОПТИМИЗАЦИЯ #13: Инициализация watchdog timer
+  esp_task_wdt_init(WDT_TIMEOUT_SECONDS, true);
+  esp_task_wdt_add(NULL);
   
   // PWM настройка
   // 🔧 ИСПРАВЛЕНИЕ #7: Частота ШИМ 5000 Гц для совместимости с вентиляторами
@@ -667,6 +692,9 @@ void setup() {
 // MAIN LOOP
 // ==========================================
 void loop() {
+  // 🔧 ОПТИМИЗАЦИЯ #13: Сброс watchdog timer
+  esp_task_wdt_reset();
+
   // 🔧 DEBUG_MODE: отладочные команды
   #ifdef DEBUG_MODE
   if (Serial.available()) {
@@ -799,7 +827,8 @@ void readSensors() {
   
   // 🔧 ИСПРАВЛЕНИЕ #3: Обработка NH3 с плавным сглаживанием
   float raw = analogRead(PIN_MQ137);
-  nh3_smoothed = nh3_smoothed * 0.95f + raw * 0.05f; // Более плавное сглаживание
+  // 🔧 ИСПРАВЛЕНИЕ #7: Более плавное сглаживание NH3 (τ ≈ 2 мин)
+  nh3_smoothed = nh3_smoothed * NH3_SMOOTHING_FACTOR + raw * (1.0f - NH3_SMOOTHING_FACTOR); // Более плавное сглаживание
   float d = nh3_smoothed - nh3_baseline;
   nh3_delta = (d < 0) ? 0 : (int)d;
   
@@ -883,10 +912,13 @@ void checkAlarms() {
   if (panicAlarm) alarmActive = true;
   if (!isWaterOk) alarmActive = true;
   if (!isLidClosed || !isDoorClosed) alarmActive = true;
-  if (!isnan(tempBME) && (tempBME >= 38.0f || tempBME <= 20.0f)) alarmActive = true;
+  // 🔧 ИСПРАВЛЕНИЕ #8: Динамический нижний порог тревоги по температуре в зависимости от возраста
+  float minTempAlarm = MIN_TEMP_ALARM_LOW_BASE - (chickAgeDays > 21 ? (chickAgeDays - 21) * 0.3f : 0.0f);
+  minTempAlarm = max(minTempAlarm, 15.0f); // Не ниже 15°C
+  if (!isnan(tempBME) && (tempBME >= MIN_TEMP_ALARM_HIGH || tempBME <= minTempAlarm)) alarmActive = true;
   if (isnan(tempBME) || isnan(tempDS) || (!isnan(tempBME) && !isnan(tempDS) && fabs(tempBME - tempDS) > 3.0f)) alarmActive = true;
-  if (co2 > 1500) alarmActive = true;
-  if (nh3_delta > 500) alarmActive = true;
+  if (co2 > CO2_ALARM_THRESHOLD) alarmActive = true;
+  if (nh3_delta > NH3_ALARM_THRESHOLD) alarmActive = true;
   
   digitalWrite(PIN_BUZZER, alarmActive ? HIGH : LOW);
 }
@@ -1043,7 +1075,7 @@ void updateDisplay() {
   if (menuIndex == 0) {
     struct tm ti;
     if (ntpSynced && getLocalTime(&ti)) 
-      snprintf(line, sizeof(line), "%s Day:%2d", formatDate(&ti).c_str(), chickAgeDays);
+      char dateBuf[12]; formatDate(&ti, dateBuf, sizeof(dateBuf)); snprintf(line, sizeof(line), "%s Day:%2d", dateBuf, chickAgeDays);
     else 
       snprintf(line, sizeof(line), "--- -- -- Day:%2d", chickAgeDays);
     
@@ -1214,7 +1246,8 @@ void onEvent(AsyncWebSocket* s, AsyncWebSocketClient* c, AwsEventType t, void* a
 
 void notifyClients() {
   // 🔧 ИСПРАВЛЕНИЕ #2: Увеличенный буфер для JSON
-  StaticJsonDocument<1024> doc; 
+  // 🔧 ОПТИМИЗАЦИЯ #12: Уменьшенный буфер JSON для экономии RAM
+  StaticJsonDocument<768> doc; 
   doc.clear();
   
   doc["t"] = isnan(tempBME) ? -999.0f : tempBME; 
@@ -1257,11 +1290,11 @@ void notifyClients() {
     doc["eventReminder"] = "🌡 Критическая температура! Проверьте нагреватели и вентиляцию."; 
     doc["eventType"] = 2; 
   }
-  else if (co2 > 1500) { 
+  else if (co2 > CO2_ALARM_THRESHOLD) { 
     doc["eventReminder"] = "🌬 Высокий CO₂! Проветрите помещение без сквозняка."; 
     doc["eventType"] = 2; 
   }
-  else if (nh3_delta > 500) { 
+  else if (nh3_delta > NH3_ALARM_THRESHOLD) { 
     doc["eventReminder"] = "☠️ Высокий аммиак! Срочная замена подстилки."; 
     doc["eventType"] = 2; 
   }
